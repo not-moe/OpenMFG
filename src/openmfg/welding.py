@@ -24,7 +24,7 @@ from ._checks import require_positive
 ABSOLUTE_ZERO_C = -273.15
 
 _ALIASES = {
-    "location": {"location", "node", "node id", "point", "sensor", "tracking point"},
+    "location": {"location", "node", "node id", "point", "points", "sensor", "tracking point"},
     "time_s": {"time"},
     "temperature_c": {"temperature", "temp"},
     "displacement_mm": {"displacement", "total displacement", "distortion", "disp"},
@@ -50,11 +50,16 @@ class WeldingDataError(ValueError):
 
 
 def _split_header(header: str) -> tuple[str, str | None]:
-    """Split 'Temperature [°C]' or 'time_s' into a name and a unit."""
-    text = str(header).strip().lower()
+    """Split a header into a name and a unit.
+
+    Handles 'Temperature [°C]', 'time_s' and Simufact's 'Particle-1 (Temperature - °C)'.
+    """
+    text = str(header).strip().lstrip("#").strip().lower().replace("â°", "°")
     match = re.fullmatch(r"(.*?)\s*[\[(]\s*(.*?)\s*[\])]", text)
     if match:
         name, unit = match.groups()
+        if " - " in unit:
+            name, unit = unit.rsplit(" - ", 1)
         unit = unit.replace("°", "").replace("µ", "u").replace("μ", "u").replace(" ", "")
     else:
         name, unit = text, None
@@ -187,19 +192,97 @@ def load_wide_csv(
     return data
 
 
-def load_profiles(path: str | Path, *, sep: str = ",", decimal: str = ".") -> pd.DataFrame:
+def load_abaqus_report(
+    path: str | Path, *, temperature_unit: str = "c", time_unit: str = "s"
+) -> pd.DataFrame:
+    """Read nodal temperature histories from an Abaqus X-Y report (``.rpt``).
+
+    Abaqus files carry no units, so give them if the model was not in °C and seconds:
+    ``temperature_unit`` can be c, k or f, and ``time_unit`` s, ms or min. Every column in
+    the report must be a temperature. Returns the same table as ``load_welding_csv``,
+    with nodes named like ``Node 63``.
+    """
+    lines = Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    x_line = next((i for i, line in enumerate(lines) if line.split()[:1] == ["X"]), None)
+    if x_line is None:
+        raise WeldingDataError(f"{Path(path).name} is not an Abaqus X-Y report")
+
+    # Long names are wrapped over several lines, the last of which holds the X.
+    first = x_line
+    while first > 0 and lines[first - 1].strip():
+        first -= 1
+    pieces: list[str] = []
+    for line in lines[first : x_line + 1]:
+        cells = re.split(r"\s{2,}", line.strip())
+        cells = cells[1:] if cells[0] == "X" else cells
+        if pieces and len(cells) != len(pieces):
+            raise WeldingDataError("cannot match the wrapped column names in the report")
+        pieces = [a + b for a, b in zip(pieces, cells, strict=True)] if pieces else cells
+    nodes = [re.search(r"\bN: (\d+)", name) for name in pieces]
+    names = [f"Node {node[1]}" if node else name for node, name in zip(nodes, pieces, strict=True)]
+    if len(set(names)) != len(names):
+        names = pieces  # the same node number in two parts
+
+    rows = []
+    for line in lines[x_line + 1 :]:
+        cells = line.split()
+        if not cells:
+            if rows:
+                break  # a summary block follows the table
+            continue
+        try:
+            row = [float("nan") if cell == "NoValue" else float(cell) for cell in cells]
+        except ValueError:
+            raise WeldingDataError(f"unexpected line in the table: {line.strip()!r}") from None
+        if len(row) != len(names) + 1:
+            raise WeldingDataError(f"expected {len(names) + 1} values: {line.strip()!r}")
+        rows.append(row)
+    table = pd.DataFrame(rows, columns=["time", *names], dtype=float)
+    time = _to_standard_unit(table["time"], "time_s", time_unit.lower())
+    frames = []
+    for name in names:
+        values = _to_standard_unit(table[name], "temperature_c", temperature_unit.lower())
+        frame = pd.DataFrame({"location": name, "time_s": time, "temperature_c": values})
+        frames.append(frame.dropna())  # NoValue: this curve has no point at that time
+    data = pd.concat(frames, ignore_index=True)
+    _raise_if_invalid(data)
+    return data
+
+
+def load_profiles(
+    path: str | Path,
+    displacement_path: str | Path | None = None,
+    *,
+    sep: str = ",",
+    decimal: str = ".",
+) -> pd.DataFrame:
     """Read temperature and displacement by position at one moment, without a time column.
 
-    This is the layout of a table of Simufact Welding particle results, with headers such
-    as ``Particle #``, ``Particle Temperature (degC)`` and ``Particle Displacement (mm)``.
+    Reads CSV files exported from Simufact Welding path plots, with headers such as
+    ``# Particle-1 (Points - -)`` and ``Particle-1 (Temperature - °C)``, and tables typed
+    by hand with headers such as ``Particle #`` and ``Particle Temperature (degC)``.
+    Simufact writes one quantity per file, so the displacement file can be given as well.
     Rows and columns before the table are skipped. An Excel workbook may hold one
     table per sheet, which suits a study of one parameter; sheets without a table are
     ignored. Reading Excel needs ``pip install openmfg[excel]``.
 
-    Returns the columns ``run`` (sheet or file name), ``location``, ``temperature_c``
-    and, if present, ``displacement_mm``.
+    Returns the columns ``run`` (sheet or file name), ``location`` and whichever of
+    ``temperature_c`` and ``displacement_mm`` are present.
     """
-    path = Path(path)
+    data = _read_profiles(Path(path), sep, decimal)
+    if displacement_path is None:
+        return data
+    other = _read_profiles(Path(displacement_path), sep, decimal)
+    if "displacement_mm" in data or "displacement_mm" not in other:
+        raise WeldingDataError("expected a temperature file followed by a displacement file")
+    if data["run"].nunique() > 1 or other["run"].nunique() > 1:
+        raise WeldingDataError("a separate displacement file needs a single run in each file")
+    if set(data["location"]) != set(other["location"]):
+        raise WeldingDataError("temperature and displacement files have different locations")
+    return data.merge(other[["location", "displacement_mm"]], on="location")
+
+
+def _read_profiles(path: Path, sep: str, decimal: str) -> pd.DataFrame:
     if path.suffix.lower() in (".xlsx", ".xlsm"):
         sheets = pd.read_excel(path, sheet_name=None, header=None, dtype=object)
         tables = {name.strip(): sheet.values.tolist() for name, sheet in sheets.items()}
@@ -213,7 +296,7 @@ def load_profiles(path: str | Path, *, sep: str = ",", decimal: str = ".") -> pd
             table.insert(0, "run", run)
             frames.append(table)
     if not frames:
-        raise WeldingDataError(f"no table with location and temperature columns in {path.name}")
+        raise WeldingDataError(f"no table with location and result columns in {path.name}")
     return pd.concat(frames, ignore_index=True)
 
 
@@ -237,7 +320,7 @@ def _find_profile(rows: list[list], decimal: str) -> pd.DataFrame | None:
             for target in ("location", "temperature_c", "displacement_mm"):
                 if name in _ALIASES[target] and target not in found:
                     found[target] = (position, unit, str(cell))
-        if "location" in found and "temperature_c" in found:
+        if "location" in found and len(found) > 1:
             break
     else:
         return None
@@ -263,7 +346,7 @@ def _find_profile(rows: list[list], decimal: str) -> pd.DataFrame | None:
             raise WeldingDataError(f"missing or non-numeric values in column {header!r}")
     if table["location"].isna().any() or table["location"].duplicated().any():
         raise WeldingDataError("profile locations must be present and unique")
-    if (table["temperature_c"] < ABSOLUTE_ZERO_C).any():
+    if "temperature_c" in table and (table["temperature_c"] < ABSOLUTE_ZERO_C).any():
         raise WeldingDataError("temperatures below absolute zero; check the units")
     return table
 
@@ -289,18 +372,17 @@ def summarize_profiles(data: pd.DataFrame) -> pd.DataFrame:
     """Highest temperature and largest displacement of each run, with their locations."""
     rows = {}
     for run, group in data.groupby("run", sort=False):
-        hottest = group.loc[group["temperature_c"].idxmax()]
-        spikes = group["location"].iloc[find_spikes(group["temperature_c"])]
-        rows[run] = {
-            "locations": len(group),
-            "max_temperature_c": hottest["temperature_c"],
-            "hottest_location": hottest["location"],
-        }
+        row = rows[run] = {"locations": len(group)}
+        if "temperature_c" in group and group["temperature_c"].notna().any():
+            hottest = group.loc[group["temperature_c"].idxmax()]
+            spikes = group["location"].iloc[find_spikes(group["temperature_c"])]
+            row["max_temperature_c"] = hottest["temperature_c"]
+            row["hottest_location"] = hottest["location"]
+            row["temperature_spikes"] = ", ".join(spikes)
         if "displacement_mm" in group and group["displacement_mm"].notna().any():
             largest = group.loc[group["displacement_mm"].abs().idxmax()]
-            rows[run]["max_displacement_mm"] = largest["displacement_mm"]
-            rows[run]["most_displaced_location"] = largest["location"]
-        rows[run]["temperature_spikes"] = ", ".join(spikes)
+            row["max_displacement_mm"] = largest["displacement_mm"]
+            row["most_displaced_location"] = largest["location"]
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("run")
 
 

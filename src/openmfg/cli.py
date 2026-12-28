@@ -15,7 +15,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     weld = commands.add_parser("weld", help="summarise a welding simulation CSV")
-    weld.add_argument("csv")
+    weld.add_argument("file", help="CSV, or Abaqus X-Y report (.rpt)")
     weld.add_argument("--sep", default=",", help="column separator (default: comma)")
     weld.add_argument("--decimal", default=".", help="decimal mark (default: point)")
     weld.add_argument("--wide", action="store_true", help="file has one column per location")
@@ -24,11 +24,18 @@ def _parser() -> argparse.ArgumentParser:
 
     profile = commands.add_parser("profile", help="summarise results by position, without time")
     profile.add_argument("file", help="CSV, or Excel workbook with one run per sheet")
+    profile.add_argument("--displacement", help="matching displacement file")
+    profile.add_argument("--sep", default=",", help="column separator (default: comma)")
+    profile.add_argument("--decimal", default=".", help="decimal mark (default: point)")
 
     compare = commands.add_parser("compare", help="compare a simulation with thermocouple data")
     compare.add_argument("measured")
     compare.add_argument("simulated")
     compare.add_argument("--wide", action="store_true", help="files have one column per location")
+    for command in (weld, compare):
+        command.add_argument(
+            "--unit", choices=("c", "k", "f"), default="c", help="temperature unit of .rpt files"
+        )
     compare.add_argument("--no-align", action="store_true", help="do not match the peak times")
 
     line = commands.add_parser("line", help="analyse station cycle times")
@@ -67,26 +74,35 @@ def _parser() -> argparse.ArgumentParser:
 
 def _run(args: argparse.Namespace) -> None:
     if args.command == "weld":
-        if args.wide:
+        if args.file.lower().endswith(".rpt"):
+            data = welding.load_abaqus_report(args.file, temperature_unit=args.unit)
+        elif args.wide:
             data = welding.load_wide_csv(
-                args.csv, args.displacement, sep=args.sep, decimal=args.decimal
+                args.file, args.displacement, sep=args.sep, decimal=args.decimal
             )
         elif args.displacement:
             raise ValueError("--displacement needs --wide")
         else:
-            data = welding.load_welding_csv(args.csv, sep=args.sep, decimal=args.decimal)
+            data = welding.load_welding_csv(args.file, sep=args.sep, decimal=args.decimal)
         print(welding.summarize(data).T.to_string(float_format="{:.2f}".format))
         if args.out:
             from .visualization import write_welding_report
 
             print(f"\nReport: {write_welding_report(data, args.out)}")
     elif args.command == "profile":
-        table = welding.summarize_profiles(welding.load_profiles(args.file))
+        table = welding.summarize_profiles(
+            welding.load_profiles(args.file, args.displacement, sep=args.sep, decimal=args.decimal)
+        )
         print(table.T.to_string(float_format="{:.2f}".format))
-        if table["temperature_spikes"].any():
+        if "temperature_spikes" in table and table["temperature_spikes"].any():
             print("\nCheck the temperature spikes: they may be real or copying mistakes.")
     elif args.command == "compare":
-        load = welding.load_wide_csv if args.wide else welding.load_welding_csv
+
+        def load(path):
+            if path.lower().endswith(".rpt"):
+                return welding.load_abaqus_report(path, temperature_unit=args.unit)
+            return welding.load_wide_csv(path) if args.wide else welding.load_welding_csv(path)
+
         table = welding.compare_locations(
             load(args.measured), load(args.simulated), align=not args.no_align
         )
