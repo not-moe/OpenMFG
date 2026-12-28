@@ -10,6 +10,7 @@ Data is held in a tidy DataFrame with these columns:
 
 from __future__ import annotations
 
+import csv
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -184,6 +185,123 @@ def load_wide_csv(
         data["displacement_mm"] = other["displacement_mm"]
         _raise_if_invalid(data)
     return data
+
+
+def load_profiles(path: str | Path, *, sep: str = ",", decimal: str = ".") -> pd.DataFrame:
+    """Read temperature and displacement by position at one moment, without a time column.
+
+    This is the layout of a table of Simufact Welding particle results, with headers such
+    as ``Particle #``, ``Particle Temperature (degC)`` and ``Particle Displacement (mm)``.
+    Rows and columns before the table are skipped. An Excel workbook may hold one
+    table per sheet, which suits a study of one parameter; sheets without a table are
+    ignored. Reading Excel needs ``pip install openmfg[excel]``.
+
+    Returns the columns ``run`` (sheet or file name), ``location``, ``temperature_c``
+    and, if present, ``displacement_mm``.
+    """
+    path = Path(path)
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
+        sheets = pd.read_excel(path, sheet_name=None, header=None, dtype=object)
+        tables = {name.strip(): sheet.values.tolist() for name, sheet in sheets.items()}
+    else:
+        with open(path, encoding="utf-8-sig", newline="") as file:
+            tables = {path.stem: list(csv.reader(file, delimiter=sep))}
+    frames = []
+    for run, rows in tables.items():
+        table = _find_profile(rows, decimal)
+        if table is not None:
+            table.insert(0, "run", run)
+            frames.append(table)
+    if not frames:
+        raise WeldingDataError(f"no table with location and temperature columns in {path.name}")
+    return pd.concat(frames, ignore_index=True)
+
+
+def _find_profile(rows: list[list], decimal: str) -> pd.DataFrame | None:
+    """Find the header row of a profile table and return the rows under it."""
+
+    def blank(cell) -> bool:
+        return cell is None or cell != cell or not str(cell).strip()
+
+    body_start = 0
+    for row in rows:
+        body_start += 1
+        found = {}
+        for position, cell in enumerate(row):
+            if blank(cell):
+                continue
+            name, unit = _split_header(cell)
+            if name in ("particle", "particle #"):
+                name = "location"
+            name = name.removeprefix("particle ")
+            for target in ("location", "temperature_c", "displacement_mm"):
+                if name in _ALIASES[target] and target not in found:
+                    found[target] = (position, unit, str(cell))
+        if "location" in found and "temperature_c" in found:
+            break
+    else:
+        return None
+
+    body = []
+    for row in rows[body_start:]:
+        cells = [row[p] if p < len(row) else None for p, _, _ in found.values()]
+        if all(blank(cell) for cell in cells):
+            break  # the table ends at the first empty row
+        body.append(cells)
+    table = pd.DataFrame(body, columns=list(found), dtype=object)
+    if table.empty:
+        raise WeldingDataError("the profile table has no data rows")
+    for target, (_, unit, header) in found.items():
+        if target == "location":
+            table[target] = [None if blank(c) else str(c).strip() for c in table[target]]
+            continue
+        values = table[target].map(
+            lambda c: c.replace(decimal, ".") if isinstance(c, str) and decimal != "." else c
+        )
+        table[target] = _to_standard_unit(values.rename(header), target, unit).astype(float)
+        if not np.isfinite(table[target]).all():
+            raise WeldingDataError(f"missing or non-numeric values in column {header!r}")
+    if table["location"].isna().any() or table["location"].duplicated().any():
+        raise WeldingDataError("profile locations must be present and unique")
+    if (table["temperature_c"] < ABSOLUTE_ZERO_C).any():
+        raise WeldingDataError("temperatures below absolute zero; check the units")
+    return table
+
+
+def find_spikes(values, threshold: float = 0.1) -> list[int]:
+    """Positions of single points that stand apart from both neighbours.
+
+    A point is reported when it lies on the same side of both neighbours and differs
+    from each by more than ``threshold`` times the range of the data. A spike can be a
+    copying mistake or a real local effect, so check it against the simulation. The end
+    points are not checked.
+    """
+    data = np.asarray(values, dtype=float)
+    if data.size < 3:
+        return []
+    limit = threshold * np.ptp(data)
+    before, after = data[1:-1] - data[:-2], data[1:-1] - data[2:]
+    hit = (before * after > 0) & (np.minimum(abs(before), abs(after)) > limit)
+    return [int(i) for i in np.flatnonzero(hit) + 1]
+
+
+def summarize_profiles(data: pd.DataFrame) -> pd.DataFrame:
+    """Highest temperature and largest displacement of each run, with their locations."""
+    rows = {}
+    for run, group in data.groupby("run", sort=False):
+        hottest = group.loc[group["temperature_c"].idxmax()]
+        spikes = group["location"].iloc[find_spikes(group["temperature_c"])]
+        rows[run] = {
+            "locations": len(group),
+            "max_temperature_c": hottest["temperature_c"],
+            "hottest_location": hottest["location"],
+        }
+        if "displacement_mm" in group and group["displacement_mm"].notna().any():
+            largest = group.loc[group["displacement_mm"].abs().idxmax()]
+            rows[run]["max_displacement_mm"] = largest["displacement_mm"]
+            rows[run]["most_displaced_location"] = largest["location"]
+        rows[run]["temperature_spikes"] = ", ".join(spikes)
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("run")
 
 
 def _raise_if_invalid(data: pd.DataFrame) -> None:

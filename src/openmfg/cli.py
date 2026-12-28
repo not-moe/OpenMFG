@@ -22,6 +22,9 @@ def _parser() -> argparse.ArgumentParser:
     weld.add_argument("--displacement", help="matching displacement file, with --wide")
     weld.add_argument("--out", help="folder for a report with plots")
 
+    profile = commands.add_parser("profile", help="summarise results by position, without time")
+    profile.add_argument("file", help="CSV, or Excel workbook with one run per sheet")
+
     compare = commands.add_parser("compare", help="compare a simulation with thermocouple data")
     compare.add_argument("measured")
     compare.add_argument("simulated")
@@ -77,6 +80,11 @@ def _run(args: argparse.Namespace) -> None:
             from .visualization import write_welding_report
 
             print(f"\nReport: {write_welding_report(data, args.out)}")
+    elif args.command == "profile":
+        table = welding.summarize_profiles(welding.load_profiles(args.file))
+        print(table.T.to_string(float_format="{:.2f}".format))
+        if table["temperature_spikes"].any():
+            print("\nCheck the temperature spikes: they may be real or copying mistakes.")
     elif args.command == "compare":
         load = welding.load_wide_csv if args.wide else welding.load_welding_csv
         table = welding.compare_locations(
@@ -138,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         _run(args)
-    except (OSError, ValueError) as error:
+    except (ImportError, OSError, ValueError) as error:
         print(f"openmfg: error: {error}", file=sys.stderr)
         return 1
     return 0
