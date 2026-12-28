@@ -27,6 +27,38 @@ def test_line_rejects_bad_input(stations):
         production.analyze_line(stations)
 
 
+def test_output_matches_published_downtime_example():
+    # https://emboscale.com/blog/production-bottleneck-analysis/ : 27,000 s per day. The
+    # press limits the line to 443 units although the weld station has a longer cycle.
+    result = production.expected_output(
+        {"Load": 48, "Press": 56, "Weld": 58}, {"Load": 0.98, "Press": 0.92, "Weld": 0.99}
+    )
+    assert result.bottleneck == "Press"
+    assert int(result.good_units_per_hour * 7.5) == 443
+
+
+def test_output_with_scrap_by_hand():
+    # B runs 60/h but only sees 80% of starts, so it could support 75 starts/h.
+    # A limits the line to 72 starts/h, and 72 * 0.8 * 0.5 = 28.8 are good.
+    result = production.expected_output({"A": 50, "B": 60}, yields={"A": 0.8, "B": 0.5})
+    assert result.bottleneck == "A"
+    assert result.started_units_per_hour == pytest.approx(72)
+    assert result.good_units_per_hour == pytest.approx(28.8)
+
+
+def test_output_equals_simple_line_without_losses():
+    stations = {"A": 30, "B": 45}
+    simple = production.analyze_line(stations).throughput_per_hour
+    assert production.expected_output(stations).good_units_per_hour == pytest.approx(simple)
+
+
+def test_output_rejects_bad_factors():
+    with pytest.raises(ValueError, match="unknown"):
+        production.expected_output({"A": 1}, {"B": 0.9})
+    with pytest.raises(ValueError, match="at most 1"):
+        production.expected_output({"A": 1}, yields={"A": 95})
+
+
 def test_oee():
     # 480 min shift, 60 min down, 1 min ideal cycle, 378 made, 360 good.
     result = production.oee(28_800, 3_600, 60, 378, 360)

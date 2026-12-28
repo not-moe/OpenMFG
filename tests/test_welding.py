@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -102,3 +103,82 @@ def test_heat_input():
     assert welding.heat_input(25, 200, 5, 0.8) == pytest.approx(0.8)
     with pytest.raises(ValueError):
         welding.heat_input(25, 200, 5, 1.2)
+
+
+def test_wide_and_long_files_give_identical_summaries(tmp_path):
+    long = tmp_path / "long.csv"
+    long.write_text(
+        "Location,Time [s],Temperature [K],Displacement [mm]\n"
+        "Node 1,0,300,0\nNode 1,1,1300,0.2\nNode 1,2,700,0.1\n"
+        "Node C,0,300,0\nNode C,1,900,-0.3\nNode C,2,600,0.2\n"
+    )
+    temp = tmp_path / "temp.csv"
+    temp.write_text("Time [s],Node 1 [K],Node C [K]\n0,300,300\n1,1300,900\n2,700,600\n")
+    disp = tmp_path / "disp.csv"
+    disp.write_text("Time [ms],Node C,Node 1\n0,0,0\n1000,-0.3,0.2\n2000,0.2,0.1\n")
+    pd.testing.assert_frame_equal(
+        welding.summarize(welding.load_wide_csv(temp, disp)),
+        welding.summarize(welding.load_welding_csv(long)),
+        check_index_type=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("temp", "disp", "message"),
+    [
+        ("Node 1,Node 2\n1,2\n", None, "one time column"),
+        ("Time\n1\n", None, "no location columns"),
+        ("Time,A [C],A [K]\n0,1,1\n", None, "repeated"),
+        ("Time,A [bar]\n0,1\n", None, "unknown unit"),
+        ("Time,A\n0,1\n1,x\n", None, "non-numeric"),
+        ("Time,A\n0,1\n", "Time,B\n0,1\n", "different locations"),
+        ("Time,A\n0,1\n", "Time,A\n1,1\n", "different times"),
+    ],
+)
+def test_bad_wide_files_are_rejected(tmp_path, temp, disp, message):
+    temp_path = write(tmp_path, temp)
+    disp_path = None
+    if disp:
+        disp_path = tmp_path / "disp.csv"
+        disp_path.write_text(disp)
+    with pytest.raises(welding.WeldingDataError, match=message):
+        welding.load_wide_csv(temp_path, disp_path)
+
+
+def curve(time):
+    return 25 + 900 * np.exp(-(((time - 20) / 6) ** 2))
+
+
+def test_comparison_recovers_known_offsets():
+    # The simulation starts 7.3 s before the logger and reads 10 °C too hot.
+    simulated = np.arange(0, 60, 0.1)
+    measured = np.arange(10, 50, 0.25)
+    result = welding.compare_histories(
+        measured + 7.3, curve(measured), simulated, curve(simulated) + 10
+    )
+    assert result.time_shift_s == pytest.approx(7.3, abs=0.01)
+    assert result.peak_error_c == pytest.approx(10, abs=0.1)
+    assert result.rms_error_c == pytest.approx(10, abs=0.1)
+    assert result.coverage == 1
+
+
+def test_comparison_without_alignment():
+    result = welding.compare_histories([0, 1, 2], [0, 10, 0], [0, 1, 2], [3, 14, 0], align=False)
+    assert result.time_shift_s == 0
+    assert result.peak_error_c == 4
+    assert result.max_abs_error_c == 4
+    assert result.rms_error_c == pytest.approx(math.sqrt(25 / 3))
+
+
+def test_comparison_rejects_unusable_records():
+    with pytest.raises(ValueError, match="overlap"):
+        welding.compare_histories([0, 1, 2], [0, 1, 0], [5, 6, 7], [0, 1, 0], align=False)
+    with pytest.raises(ValueError, match="cannot align"):
+        welding.compare_histories([0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 0])
+
+
+def test_compare_locations_needs_matching_names():
+    data = history([0, 1, 2], [20, 900, 100])
+    assert welding.compare_locations(data, data).loc["A", "rms_error_c"] == 0
+    with pytest.raises(welding.WeldingDataError, match="not in the simulation"):
+        welding.compare_locations(data, data.assign(location="B"))
