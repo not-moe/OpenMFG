@@ -7,4 +7,8 @@
 - Takt time, line balance, cycle time summaries and OEE
 - Milling and turning calculations
 - Temperature, displacement and line balance plots, and Markdown reports
-- `openmfg` command with `weld`, `line` and `mill`
+- Importer for files with one column per location
+- Comparison of simulated and thermocouple temperature histories
+- Turning and drilling estimates
+- Expected line output with station downtime and scrap
+- `openmfg` command with `weld`, `compare`, `line`, `mill`, `turn` and `drill`
