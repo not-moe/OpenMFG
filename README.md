@@ -10,8 +10,9 @@ optimization, simulation data processing, and engineering visualization.
 | `openmfg.cnc` | Milling, turning and drilling: speeds, feeds, removal rate, cutting time, power, chip thinning and turning roughness |
 | `openmfg.visualization` | Temperature, displacement and line balance plots, and Markdown reports |
 
-This is an early version. The welding importer has not yet been tested on real
-solver exports.
+This is an early version. The reader for results by position has been tested on Simufact
+Welding particle results from eight simulations. The time history importers have not yet
+been tested on raw solver exports.
 
 ## Install
 
@@ -30,6 +31,7 @@ openmfg mill --diameter 10 --teeth 3 --vc 300 --fz 0.05 --ap 5 --ae 4 --length 5
 openmfg turn --diameter 50 --vc 120 --feed 0.2 --ap 3 --length 100 --kc 3100
 openmfg drill --diameter 15 --vc 50 --feed 0.15 --depth 30 --holes 5
 openmfg compare measured.csv simulated.csv
+openmfg profile results.xlsx
 ```
 
 ![Temperature history at three distances from a weld, from synthetic data](docs/temperature.png)
@@ -73,6 +75,21 @@ welding.load_welding_csv("export.csv", {"temperature_c": "TEMP_N42 [K]"})
 Files with one column per location (`Time [s],Node 1 [K],Node 2 [K]`) load with
 `welding.load_wide_csv("temperature.csv", "displacement.csv")` or
 `openmfg weld temperature.csv --wide`. The displacement file is optional.
+
+### Results by position
+
+`openmfg profile` reads tables without a time column, such as particle results from
+Simufact Welding:
+
+```
+Particle #,Particle Temperature (degC),Particle Displacement (mm)
+1,100.0,0.50
+2,150.0,0.42
+```
+
+An Excel workbook can hold one simulation per sheet, so a study of voltage or travel speed
+is summarised in one table. Single points that stand apart from their neighbours are listed
+for checking. Excel files need `python -m pip install -e ".[excel]"`.
 
 ### Comparing with thermocouple data
 
