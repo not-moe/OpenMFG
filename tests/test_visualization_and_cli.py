@@ -75,3 +75,10 @@ def test_profile_command(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "2, 3" in out
     assert "copying mistakes" in out
+
+
+def test_abaqus_report_commands(capsys):
+    path = str(Path(__file__).parent / "data" / "parafem_abaqus_excerpt.rpt")
+    assert cli.main(["weld", path]) == 0
+    assert "Node 63" in capsys.readouterr().out
+    assert cli.main(["compare", path, path, "--no-align"]) == 0

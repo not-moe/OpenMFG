@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -236,3 +237,64 @@ def test_spikes():
     assert welding.find_spikes([0, 25, 50, 20, 60, 80, 100]) == [2, 3]
     assert welding.find_spikes([0, 50, 100, 50, 0], threshold=0.6) == []
     assert welding.find_spikes([0, 10, 20, 30]) == []
+
+
+def test_real_abaqus_report():
+    data = welding.load_abaqus_report(Path(__file__).parent / "data/parafem_abaqus_excerpt.rpt")
+    # The names are wrapped in the file: "N: 6" above "3_1" is node 63, the cube centre.
+    assert data["location"].unique().tolist() == ["Node 63", "Node 125"]
+    centre = data[data["location"] == "Node 63"]
+    assert len(centre) == 50
+    assert centre["time_s"].iloc[1] == pytest.approx(0.01)
+    assert centre["temperature_c"].iloc[1] == pytest.approx(199.328781)
+
+
+def test_abaqus_units_and_missing_values(tmp_path):
+    path = tmp_path / "xy.rpt"
+    path.write_text(
+        "\n      X      TC1      TC2\n\n  0.  300.  NoValue\n  1.  400.  350.\n\n MAXIMUM 1.\n"
+    )
+    data = welding.load_abaqus_report(path, temperature_unit="K", time_unit="min")
+    assert data["location"].tolist() == ["TC1", "TC1", "TC2"]
+    assert data["time_s"].tolist() == [0, 60, 60]
+    assert data["temperature_c"].iloc[0] == pytest.approx(26.85)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("Time,Temp\n0,1\n", "not an Abaqus"),
+        ("  X    A\n\n 0. 1. 2.\n", "expected 2 values"),
+        ("  X    A\n\n 0. abc\n", "unexpected line"),
+        ("  A   B\n  X    A\n\n 0. 1.\n", "wrapped column names"),
+        ("  X    A\n\n", "no data rows"),
+    ],
+)
+def test_bad_abaqus_reports_are_rejected(tmp_path, text, message):
+    path = tmp_path / "bad.rpt"
+    path.write_text(text)
+    with pytest.raises(welding.WeldingDataError, match=message):
+        welding.load_abaqus_report(path)
+
+
+# Header lines as written by Simufact Welding path plots; the numbers are made up.
+SIMUFACT = "# CSV file produced by Simufact\n# Date of creation: 01.01.2026 12:00:00\n#\n"
+
+
+def test_simufact_path_plot_files(tmp_path):
+    temp, disp = tmp_path / "temperature.csv", tmp_path / "displacement.csv"
+    temp.write_text(
+        SIMUFACT + "# Particle-1 (Points - -),Particle-1 (Temperature - °C)\n1,80.5\n2,90\n",
+        encoding="utf-8",
+    )
+    disp.write_text(
+        SIMUFACT + "# Particle-1 (Points - -),Particle-1 (Total displacement - mm)\n1,.5\n2,.4\n"
+    )
+    data = welding.load_profiles(temp, disp)
+    assert data["location"].tolist() == ["1", "2"]
+    assert data["temperature_c"].tolist() == [80.5, 90]
+    assert data["displacement_mm"].tolist() == [0.5, 0.4]
+    alone = welding.summarize_profiles(welding.load_profiles(disp)).iloc[0]
+    assert alone["most_displaced_location"] == "1"
+    with pytest.raises(welding.WeldingDataError, match="followed by"):
+        welding.load_profiles(disp, temp)
