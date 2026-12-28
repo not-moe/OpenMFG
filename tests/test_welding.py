@@ -182,3 +182,57 @@ def test_compare_locations_needs_matching_names():
     assert welding.compare_locations(data, data).loc["A", "rms_error_c"] == 0
     with pytest.raises(welding.WeldingDataError, match="not in the simulation"):
         welding.compare_locations(data, data.assign(location="B"))
+
+
+# Made-up numbers in the layout of a table copied from Simufact Welding particle results.
+PROFILE = [
+    ["Voltage:", 16, "V", None, None, None],
+    [None] * 6,
+    [None] * 3 + ["Particle #", "Particle Temperature (degC) ", "Particle Displacement (mm)"],
+    [None] * 3 + [1, 100.0, 0.5],
+    [None] * 3 + [2, 150.0, -0.9],
+    [None] * 3 + [3, 130.0, 0.2],
+    [None] * 6,
+]
+
+
+def test_profile_workbook(tmp_path):
+    path = tmp_path / "study.xlsx"
+    with pd.ExcelWriter(path) as writer:
+        pd.DataFrame([["Plots only"]]).to_excel(writer, sheet_name="Plots", header=False)
+        for name in ("16 V ", "32 V"):
+            pd.DataFrame(PROFILE).to_excel(writer, sheet_name=name, header=False, index=False)
+    data = welding.load_profiles(path)
+    assert data["run"].unique().tolist() == ["16 V", "32 V"]
+    assert data["location"].tolist() == ["1", "2", "3"] * 2
+    row = welding.summarize_profiles(data).loc["16 V"]
+    assert (row["max_temperature_c"], row["hottest_location"]) == (150, "2")
+    assert (row["max_displacement_mm"], row["most_displaced_location"]) == (-0.9, "2")
+
+
+def test_profile_csv_converts_units(tmp_path):
+    path = write(tmp_path, "Node;Temperature [K]\n7;300,15\n")
+    data = welding.load_profiles(path, sep=";", decimal=",")
+    assert data.loc[0, "temperature_c"] == pytest.approx(27)
+    assert "displacement_mm" not in data
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("Time,Temp\n0,1\n", "no table"),
+        ("Node,Temp\n", "no data rows"),
+        ("Node,Temp\n1,x\n", "non-numeric"),
+        ("Node,Temp\n1,5\n1,6\n", "unique"),
+        ("Node,Temp\n1,-400\n", "absolute zero"),
+    ],
+)
+def test_bad_profiles_are_rejected(tmp_path, text, message):
+    with pytest.raises(welding.WeldingDataError, match=message):
+        welding.load_profiles(write(tmp_path, text))
+
+
+def test_spikes():
+    assert welding.find_spikes([0, 25, 50, 20, 60, 80, 100]) == [2, 3]
+    assert welding.find_spikes([0, 50, 100, 50, 0], threshold=0.6) == []
+    assert welding.find_spikes([0, 10, 20, 30]) == []

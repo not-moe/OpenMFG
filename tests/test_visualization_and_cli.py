@@ -66,3 +66,12 @@ def test_wide_and_compare_commands(tmp_path, capsys):
     assert "rms_error_c" in capsys.readouterr().out
     assert cli.main(["weld", str(path), "--displacement", str(path)]) == 1
     assert "--wide" in capsys.readouterr().err
+
+
+def test_profile_command(tmp_path, capsys):
+    path = tmp_path / "profile.csv"
+    path.write_text("Node,Temp\n1,20\n2,100\n3,40\n4,90\n5,95\n")
+    assert cli.main(["profile", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "2, 3" in out
+    assert "copying mistakes" in out

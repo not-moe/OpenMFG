@@ -37,6 +37,20 @@ def test_output_matches_published_downtime_example():
     assert int(result.good_units_per_hour * 7.5) == 443
 
 
+def test_output_matches_published_scrap_example():
+    # "Logistics Systems Design", chapter 13, "Manufacturing Models", pp. 220-221, Georgia
+    # Tech: defect rates of 4%, 1% and 3% need inputs of 105,219, 101,010 and 100,000 parts
+    # to deliver 97,000. Stations with exactly those capacities must therefore give 97,000.
+    # https://www2.isye.gatech.edu/~mgoetsch/cali/Logistics%20Systems%20Design/Full%20Text%20PDF/Manufacturing%20Models.pdf
+    inputs = {"M1": 105_219, "M2": 101_010, "M3": 100_000}
+    result = production.expected_output(
+        {name: 3600 / parts for name, parts in inputs.items()},
+        yields={"M1": 0.96, "M2": 0.99, "M3": 0.97},
+    )
+    assert result.good_units_per_hour == pytest.approx(97_000, abs=1)
+    assert result.started_units_per_hour == pytest.approx(105_219, abs=1)
+
+
 def test_output_with_scrap_by_hand():
     # B runs 60/h but only sees 80% of starts, so it could support 75 starts/h.
     # A limits the line to 72 starts/h, and 72 * 0.8 * 0.5 = 28.8 are good.
