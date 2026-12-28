@@ -47,7 +47,8 @@ def analyze_line(station_times_s: Mapping[str, float], takt_s: float | None = No
 
     The slowest station sets the line cycle time. Balance efficiency is total work
     divided by (stations * line cycle time). Buffers, downtime, scrap and
-    variability are not modelled, so throughput is an upper limit.
+    variability are not modelled, so throughput is an upper limit. See
+    ``expected_output`` to include downtime and scrap.
     """
     if not station_times_s:
         raise ValueError("at least one station is required")
@@ -67,6 +68,50 @@ def analyze_line(station_times_s: Mapping[str, float], takt_s: float | None = No
         takt_time_s=takt_s,
         minimum_stations=None if takt_s is None else math.ceil(work / takt_s - 1e-9),
     )
+
+
+@dataclass(frozen=True)
+class OutputResult:
+    """Expected long-run output of a serial line with downtime and scrap."""
+
+    bottleneck: str
+    good_units_per_hour: float
+    started_units_per_hour: float
+    line_yield: float
+
+
+def expected_output(
+    station_times_s: Mapping[str, float],
+    availability: Mapping[str, float] | None = None,
+    yields: Mapping[str, float] | None = None,
+) -> OutputResult:
+    """Expected good output of a serial line, with stations given in process order.
+
+    ``availability`` is the fraction of time a station is running and ``yields`` the
+    fraction of units it passes on; stations left out count as 1. Scrap is removed
+    where it occurs, so stations after it handle fewer units. The bottleneck is the
+    station that limits good output, which may not be the slowest one.
+
+    This assumes enough buffer between stations that a stop at one does not starve or
+    block the others. With little buffer, real output is lower.
+    """
+    analyze_line(station_times_s)  # checks the cycle times
+    availability, yields = dict(availability or {}), dict(yields or {})
+    for label, factors in (("availability", availability), ("yields", yields)):
+        unknown = set(factors) - set(station_times_s)
+        if unknown:
+            raise ValueError(f"{label} given for unknown stations: {sorted(unknown)}")
+        for name, value in factors.items():
+            if not 0 < value <= 1:
+                raise ValueError(f"{label} of {name} must be above 0 and at most 1, got {value}")
+    reaching = 1.0  # fraction of started units that arrive at the station
+    limits = {}  # started units per hour that each station can keep up with
+    for name, cycle in station_times_s.items():
+        limits[name] = throughput_per_hour(cycle) * availability.get(name, 1) / reaching
+        reaching *= yields.get(name, 1)
+    bottleneck = min(limits, key=lambda name: limits[name])
+    started = limits[bottleneck]
+    return OutputResult(bottleneck, started * reaching, started, reaching)
 
 
 def load_cycle_times(path: str | Path) -> pd.DataFrame:

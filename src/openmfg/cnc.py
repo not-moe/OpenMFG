@@ -61,7 +61,9 @@ def turning_roughness(feed_mm_rev: float, nose_radius_mm: float) -> float:
 
 
 @dataclass(frozen=True)
-class MillingResult:
+class CuttingResult:
+    """Estimates for one cut. Power and torque are at the cutter, before drive losses."""
+
     spindle_rpm: float
     feed_mm_min: float
     mrr_cm3_min: float
@@ -81,7 +83,7 @@ def milling(
     path_length_mm: float,
     specific_cutting_force_n_mm2: float | None = None,
     max_spindle_rpm: float | None = None,
-) -> MillingResult:
+) -> CuttingResult:
     """Estimate speed, feed, removal rate, time and power for a milling cut.
 
     ``path_length_mm`` is the feed path including approach and overtravel; rapid
@@ -93,17 +95,75 @@ def milling(
         radial_depth_mm=radial_depth_mm,
         path_length_mm=path_length_mm,
     )
-    rpm = spindle_speed(cutting_speed_m_min, diameter_mm)
+    rpm = _limited_speed(cutting_speed_m_min, diameter_mm, max_spindle_rpm)
     if radial_depth_mm > diameter_mm:
         raise ValueError("radial_depth_mm cannot exceed diameter_mm")
-    if max_spindle_rpm is not None:
-        require_positive(max_spindle_rpm=max_spindle_rpm)
-        rpm = min(rpm, max_spindle_rpm)
     feed = feed_rate(feed_per_tooth_mm, teeth, rpm)
     mrr = axial_depth_mm * radial_depth_mm * feed / 1000
+    return _result(rpm, feed, mrr, path_length_mm, specific_cutting_force_n_mm2)
+
+
+def turning(
+    *,
+    diameter_mm: float,
+    cutting_speed_m_min: float,
+    feed_mm_rev: float,
+    depth_of_cut_mm: float,
+    length_mm: float,
+    specific_cutting_force_n_mm2: float | None = None,
+    max_spindle_rpm: float | None = None,
+) -> CuttingResult:
+    """Estimate one longitudinal turning pass at constant spindle speed.
+
+    ``diameter_mm`` is the diameter at which the cutting speed applies, and removal
+    rate uses the usual approximation of speed * depth * feed. ``length_mm`` includes
+    approach and overtravel.
+    """
+    require_positive(feed_mm_rev=feed_mm_rev, depth_of_cut_mm=depth_of_cut_mm, length_mm=length_mm)
+    if depth_of_cut_mm > diameter_mm / 2:
+        raise ValueError("depth_of_cut_mm cannot exceed the radius")
+    rpm = _limited_speed(cutting_speed_m_min, diameter_mm, max_spindle_rpm)
+    mrr = cutting_speed(rpm, diameter_mm) * depth_of_cut_mm * feed_mm_rev
+    return _result(rpm, feed_mm_rev * rpm, mrr, length_mm, specific_cutting_force_n_mm2)
+
+
+def drilling(
+    *,
+    diameter_mm: float,
+    cutting_speed_m_min: float,
+    feed_mm_rev: float,
+    depth_mm: float,
+    holes: int = 1,
+    specific_cutting_force_n_mm2: float | None = None,
+    max_spindle_rpm: float | None = None,
+) -> CuttingResult:
+    """Estimate drilling into solid material.
+
+    ``feed_mm_rev`` is for the whole drill, not per lip. ``depth_mm`` is the feed
+    distance per hole, so add the drill point and breakthrough if they matter. Time
+    is cutting time for all holes, without pecking, retracts or positioning.
+    """
+    require_positive(feed_mm_rev=feed_mm_rev, depth_mm=depth_mm, holes=holes)
+    rpm = _limited_speed(cutting_speed_m_min, diameter_mm, max_spindle_rpm)
+    feed = feed_mm_rev * rpm
+    mrr = math.pi * diameter_mm**2 / 4 * feed / 1000
+    return _result(rpm, feed, mrr, depth_mm * holes, specific_cutting_force_n_mm2)
+
+
+def _limited_speed(speed_m_min: float, diameter_mm: float, max_rpm: float | None) -> float:
+    rpm = spindle_speed(speed_m_min, diameter_mm)
+    if max_rpm is None:
+        return rpm
+    require_positive(max_spindle_rpm=max_rpm)
+    return min(rpm, max_rpm)
+
+
+def _result(
+    rpm: float, feed: float, mrr: float, distance_mm: float, kc: float | None
+) -> CuttingResult:
     power = torque = None
-    if specific_cutting_force_n_mm2 is not None:
-        require_positive(specific_cutting_force_n_mm2=specific_cutting_force_n_mm2)
-        power = mrr * specific_cutting_force_n_mm2 / 60_000
+    if kc is not None:
+        require_positive(specific_cutting_force_n_mm2=kc)
+        power = mrr * kc / 60_000
         torque = power * 60_000 / (2 * math.pi * rpm)
-    return MillingResult(rpm, feed, mrr, path_length_mm / feed, power, torque)
+    return CuttingResult(rpm, feed, mrr, distance_mm / feed, power, torque)

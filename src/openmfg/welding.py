@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,17 @@ def _split_header(header: str) -> tuple[str, str | None]:
     return re.sub(r"[_\s]+", " ", name).strip(), unit
 
 
+def _to_standard_unit(values: pd.Series, target: str, unit: str | None) -> pd.Series:
+    """Convert to the unit of ``target``. No unit means it is already in that unit."""
+    scale, offset = 1, 0
+    if unit is not None:
+        if unit not in _UNITS[target]:
+            raise WeldingDataError(f"unknown unit {unit!r} in column {values.name!r}")
+        scale, offset = _UNITS[target][unit]
+    # Text that is not a number becomes NaN, which validation then reports.
+    return pd.to_numeric(values, errors="coerce") * scale + offset
+
+
 def load_welding_csv(
     path: str | Path,
     columns: Mapping[str, str] | None = None,
@@ -75,7 +87,8 @@ def load_welding_csv(
 
     Common headers such as ``Time [s]``, ``Temperature (K)`` and ``Displacement [m]``
     are recognised, and values are converted to s, °C and mm. A header without a
-    unit is assumed to be in those units already.
+    unit is assumed to be in those units already. The file needs one row per location
+    and time; see ``load_wide_csv`` for files with one column per location.
 
     Use ``columns`` when headers are not recognised. It maps a standard column name
     to the header in the file, e.g. ``{"temperature_c": "TEMP_N42 [K]"}``.
@@ -103,14 +116,7 @@ def load_welding_csv(
             continue
         values = raw[matches[0]]
         if target in _NUMERIC:
-            unit = _split_header(matches[0])[1]
-            scale, offset = 1, 0
-            if unit is not None:
-                if unit not in _UNITS[target]:
-                    raise WeldingDataError(f"unknown unit {unit!r} in column {matches[0]!r}")
-                scale, offset = _UNITS[target][unit]
-            # Text that is not a number becomes NaN, which validation then reports.
-            values = pd.to_numeric(values, errors="coerce") * scale + offset
+            values = _to_standard_unit(values, target, _split_header(matches[0])[1])
         else:
             values = values.astype("string").str.strip()
         data[target] = values
@@ -122,10 +128,68 @@ def load_welding_csv(
         data.insert(0, "location", "all")
 
     if validate:
-        problems = validate_history(data)
-        if problems:
-            raise WeldingDataError("invalid welding data:\n- " + "\n- ".join(problems))
+        _raise_if_invalid(data)
     return data
+
+
+def _read_wide(path: str | Path, target: str, sep: str, decimal: str) -> pd.DataFrame:
+    """Reshape a file with one time column and one column per location."""
+    raw = pd.read_csv(path, sep=sep, decimal=decimal, encoding="utf-8-sig")
+    times = [c for c in raw.columns if _split_header(c)[0] in _ALIASES["time_s"]]
+    if len(times) != 1:
+        raise WeldingDataError(f"expected one time column, found {times} in {list(raw.columns)}")
+    time = _to_standard_unit(raw[times[0]], "time_s", _split_header(times[0])[1])
+    frames = []
+    for column in raw.columns.drop(times[0]):
+        # Only bracketed units count here, so that a point named "Node C" keeps its name.
+        bracket = re.fullmatch(r"(.*?)\s*[\[(][^\[(]*[\])]\s*", str(column))
+        location = bracket[1] if bracket else str(column).strip()
+        unit = _split_header(column)[1] if bracket else None
+        values = _to_standard_unit(raw[column], target, unit)
+        frames.append(pd.DataFrame({"location": location, "time_s": time, target: values}))
+    if not frames:
+        raise WeldingDataError("the file has a time column but no location columns")
+    names = [frame["location"].iloc[0] for frame in frames if len(frame)]
+    if len(set(names)) != len(names):
+        raise WeldingDataError(f"location names are repeated: {names}")
+    return pd.concat(frames, ignore_index=True)
+
+
+def load_wide_csv(
+    temperature_path: str | Path,
+    displacement_path: str | Path | None = None,
+    *,
+    sep: str = ",",
+    decimal: str = ".",
+) -> pd.DataFrame:
+    """Read files that have one column per location, e.g. ``Time [s],Node 1 [K],Node 2 [K]``.
+
+    Each file holds a single quantity. A displacement file must have the same
+    locations and times as the temperature file. Units are read from brackets in the
+    headers; a header without brackets is assumed to be in s, °C or mm. Returns the
+    same table as ``load_welding_csv``.
+    """
+    data = _read_wide(temperature_path, "temperature_c", sep, decimal)
+    _raise_if_invalid(data)
+    if displacement_path is not None:
+        other = _read_wide(displacement_path, "displacement_mm", sep, decimal)
+        locations = data["location"].unique()
+        if set(locations) != set(other["location"]):
+            raise WeldingDataError("temperature and displacement files have different locations")
+        other = pd.concat(
+            [other[other["location"] == name] for name in locations], ignore_index=True
+        )
+        if len(data) != len(other) or not np.allclose(data["time_s"], other["time_s"]):
+            raise WeldingDataError("temperature and displacement files have different times")
+        data["displacement_mm"] = other["displacement_mm"]
+        _raise_if_invalid(data)
+    return data
+
+
+def _raise_if_invalid(data: pd.DataFrame) -> None:
+    problems = validate_history(data)
+    if problems:
+        raise WeldingDataError("invalid welding data:\n- " + "\n- ".join(problems))
 
 
 def validate_history(data: pd.DataFrame) -> list[str]:
@@ -195,9 +259,7 @@ def cooling_time(time_s, temperature_c, upper_c: float = 800.0, lower_c: float =
 
 def summarize(data: pd.DataFrame) -> pd.DataFrame:
     """Peak, final and cooling values for each location, indexed by location."""
-    problems = validate_history(data)
-    if problems:
-        raise WeldingDataError("invalid welding data:\n- " + "\n- ".join(problems))
+    _raise_if_invalid(data)
     rows = []
     for location, group in data.groupby("location", sort=False):
         peak = group.loc[group["temperature_c"].idxmax()]
@@ -217,6 +279,97 @@ def summarize(data: pd.DataFrame) -> pd.DataFrame:
             row["final_displacement_mm"] = final["displacement_mm"]
         rows.append(row)
     return pd.DataFrame(rows).set_index("location")
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """Difference between two temperature histories, as simulated minus measured."""
+
+    time_shift_s: float
+    peak_error_c: float
+    rms_error_c: float
+    max_abs_error_c: float
+    points: int
+    coverage: float
+
+
+def _peak_time(time: np.ndarray, temp: np.ndarray) -> float:
+    """Time of the peak, refined with a parabola through the three samples around it."""
+    i = int(np.argmax(temp))
+    if i == 0 or i == len(temp) - 1:
+        raise ValueError("cannot align: a record starts or ends at its peak temperature")
+    x, y = time[i - 1 : i + 2] - time[i], temp[i - 1 : i + 2]
+    a, b, _ = np.polyfit(x, y, 2)
+    return float(time[i] - b / (2 * a)) if a < 0 else float(time[i])
+
+
+def compare_histories(
+    measured_time_s,
+    measured_temperature_c,
+    simulated_time_s,
+    simulated_temperature_c,
+    *,
+    align: bool = True,
+) -> Comparison:
+    """Compare a simulated temperature history with a thermocouple measurement.
+
+    With ``align``, the simulation is shifted in time so that the two peaks coincide,
+    because a data logger and a solver rarely start together. ``time_shift_s`` is the
+    shift added to simulated times. Alignment hides a real timing error, so turn it
+    off when both records share a clock.
+
+    The simulation is linearly interpolated to the measured times where the records
+    overlap. ``coverage`` is the fraction of measured points used. ``peak_error_c``
+    compares the highest sample of each full record.
+    """
+    arrays = [
+        np.asarray(values, dtype=float)
+        for values in (
+            measured_time_s, measured_temperature_c, simulated_time_s, simulated_temperature_c,
+        )
+    ]  # fmt: skip
+    m_time, m_temp, s_time, s_temp = arrays
+    for time, temp in ((m_time, m_temp), (s_time, s_temp)):
+        if time.ndim != 1 or time.shape != temp.shape or time.size < 3:
+            raise ValueError("each record needs at least 3 times with matching temperatures")
+        if not (np.isfinite(time).all() and np.isfinite(temp).all()):
+            raise ValueError("records must not contain missing values")
+        if (np.diff(time) <= 0).any():
+            raise ValueError("times must increase")
+    shift = _peak_time(m_time, m_temp) - _peak_time(s_time, s_temp) if align else 0.0
+    shifted = s_time + shift
+    used = (m_time >= shifted[0]) & (m_time <= shifted[-1])
+    if not used.any():
+        raise ValueError("the records do not overlap in time")
+    error = np.interp(m_time[used], shifted, s_temp) - m_temp[used]
+    return Comparison(
+        time_shift_s=shift,
+        peak_error_c=float(s_temp.max() - m_temp.max()),
+        rms_error_c=float(np.sqrt(np.mean(error**2))),
+        max_abs_error_c=float(np.abs(error).max()),
+        points=int(used.sum()),
+        coverage=float(used.mean()),
+    )
+
+
+def compare_locations(
+    measured: pd.DataFrame, simulated: pd.DataFrame, *, align: bool = True
+) -> pd.DataFrame:
+    """Run ``compare_histories`` for every location in the measured table."""
+    _raise_if_invalid(measured)
+    _raise_if_invalid(simulated)
+    missing = set(measured["location"]) - set(simulated["location"])
+    if missing:
+        raise WeldingDataError(f"measured locations not in the simulation: {sorted(missing)}")
+    rows = {}
+    for location, group in measured.groupby("location", sort=False):
+        other = simulated[simulated["location"] == location]
+        result = compare_histories(
+            group["time_s"], group["temperature_c"], other["time_s"], other["temperature_c"],
+            align=align,
+        )  # fmt: skip
+        rows[location] = vars(result)
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("location")
 
 
 def heat_input(
