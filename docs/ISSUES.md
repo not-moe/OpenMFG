@@ -1,8 +1,10 @@
-# Next issues
+# Known gaps
 
-### 1. Test the importer on real solver exports
-Results by position are tested on Simufact Welding particle results. The time history
-importers (`load_welding_csv` and `load_wide_csv`) have only been tested on hand-written
-files and synthetic data. Try them on raw exports from Simufact, Abaqus or others, and
-support their headers and layout.
-**Done when** at least one raw time history export loads without a column override.
+Good places to start contributing. None of these has been started.
+
+- **Simufact time histories.** Path plots are supported. Exports of temperature against
+  time from Simufact have not been seen, so the importer may need changes for them.
+- **Drilling power.** Checked by hand only. A published example with a stated specific
+  cutting force would confirm it.
+- **Line buffers.** `production.expected_output` assumes enough buffer between stations.
+  A simulation could show how much output a line with small buffers loses.
