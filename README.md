@@ -10,9 +10,9 @@ optimization, simulation data processing, and engineering visualization.
 | `openmfg.cnc` | Milling, turning and drilling: speeds, feeds, removal rate, cutting time, power, chip thinning and turning roughness |
 | `openmfg.visualization` | Temperature, displacement and line balance plots, and Markdown reports |
 
-This is an early version. The reader for results by position has been tested on Simufact
-Welding particle results from eight simulations. The time history importers have not yet
-been tested on raw solver exports.
+This is an early version. The Abaqus reader is tested on real reports from ParaFEM, and
+the reader for results by position on Simufact Welding results. The CSV time history
+importers have only been tested on hand-written files and synthetic data.
 
 ## Install
 
@@ -76,16 +76,27 @@ Files with one column per location (`Time [s],Node 1 [K],Node 2 [K]`) load with
 `welding.load_wide_csv("temperature.csv", "displacement.csv")` or
 `openmfg weld temperature.csv --wide`. The displacement file is optional.
 
+### Abaqus reports
+
+Nodal temperature histories saved from Abaqus as an X-Y report load directly. Abaqus files
+have no units, so add `--unit k` if the model was in kelvin:
+
+```
+openmfg weld history.rpt
+openmfg compare measured.csv simulated.rpt
+```
+
 ### Results by position
 
-`openmfg profile` reads tables without a time column, such as particle results from
-Simufact Welding:
+`openmfg profile` reads tables without a time column, such as path plots exported from
+Simufact Welding. Simufact writes one quantity per file:
 
 ```
-Particle #,Particle Temperature (degC),Particle Displacement (mm)
-1,100.0,0.50
-2,150.0,0.42
+openmfg profile temperature.csv --displacement displacement.csv
 ```
+
+Tables with plain headers such as `Particle #,Temperature (degC),Displacement (mm)` also
+work.
 
 An Excel workbook can hold one simulation per sheet, so a study of voltage or travel speed
 is summarised in one table. Single points that stand apart from their neighbours are listed

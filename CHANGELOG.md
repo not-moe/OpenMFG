@@ -9,7 +9,8 @@
 - Temperature, displacement and line balance plots, and Markdown reports
 - Importer for files with one column per location
 - Comparison of simulated and thermocouple temperature histories
-- Reader for results by position (Simufact particle tables), with a spike check
+- Reader for Abaqus X-Y reports
+- Reader for results by position (Simufact Welding path plots), with a spike check
 - Turning and drilling estimates
 - Expected line output with station downtime and scrap
 - `openmfg` command with `weld`, `profile`, `compare`, `line`, `mill`, `turn` and `drill`
